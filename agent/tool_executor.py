@@ -714,7 +714,10 @@ def _begin_tool_execution(
             )
             preview = _build_tool_preview(function_name, display_args)
             agent.tool_progress_callback(
-                "tool.started", function_name, preview, display_args
+                "tool.started", function_name, preview, display_args,
+                # KOVA fork: the stable id on STARTED frames too — completions already carry it,
+                # and id-less starts forced clients back to name-FIFO pairing.
+                tool_call_id=tool_call_id,
             )
         except Exception as callback_error:
             logging.debug("Tool progress callback error: %s", callback_error)
