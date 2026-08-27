@@ -1518,6 +1518,9 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                     "tool.completed", progress_function_name, None, None,
                     duration=tool_duration, is_error=is_error,
                     result=display_function_result,
+                    # KOVA fork: the stable call id lets SSE clients correlate a completion with
+                    # ITS started frame — name-only FIFO misattributed same-name outcomes.
+                    tool_call_id=tc.id,
                 )
             except Exception as cb_err:
                 logging.debug("Tool progress callback error: %s", cb_err)
@@ -2307,6 +2310,8 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     "tool.completed", function_name, None, None,
                     duration=tool_duration, is_error=_is_error_result,
                     result=display_function_result,
+                    # KOVA fork: stable call id for SSE correlation (see the sibling site).
+                    tool_call_id=tool_call.id,
                 )
             except Exception as cb_err:
                 logging.debug("Tool progress callback error: %s", cb_err)

@@ -3917,7 +3917,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 # KOVA fork: forward the executor's failure bit — the adapter dropped **kwargs,
                 # so every failed tool reached SSE clients as a clean tool.completed and clients
                 # rendered failures as successes (kova codex rich round-2).
-                _enqueue(event_name, {"message_id": message_id, "tool_name": tool_name, "preview": preview, "args": args, "is_error": bool(kwargs.get("is_error"))})
+                _enqueue(event_name, {"message_id": message_id, "tool_name": tool_name, "preview": preview, "args": args, "is_error": bool(kwargs.get("is_error")), "tool_call_id": kwargs.get("tool_call_id")})
 
         async def _run_and_signal() -> None:
             try:
