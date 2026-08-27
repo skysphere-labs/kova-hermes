@@ -809,6 +809,24 @@ def _session_chat_user_message(body: Dict[str, Any], *, param: str = "message") 
         return None, _multimodal_validation_error(exc, param=param)
 
 
+def _is_internal_history_row(message) -> bool:
+    """KOVA fork: True for rows that are internal scaffolding, never conversation.
+
+    Compaction summaries are classified by the compressor's own classifier (shared
+    source of truth); any row carrying a display_kind marker (model_switch,
+    async_delegation_complete, hidden, ...) is bookkeeping by definition.
+    """
+    if not isinstance(message, dict):
+        return False
+    if message.get("display_kind"):
+        return True
+    try:
+        from agent.context_compressor import is_compaction_summary_message
+        return bool(is_compaction_summary_message(message))
+    except Exception:
+        return False
+
+
 def check_api_server_requirements() -> bool:
     """Check if API server dependencies are available."""
     return AIOHTTP_AVAILABLE
@@ -3307,7 +3325,7 @@ class APIServerAdapter(BasePlatformAdapter):
         safe_keys = (
             "id", "session_id", "role", "content", "tool_call_id", "tool_calls",
             "tool_name", "timestamp", "token_count", "finish_reason", "reasoning",
-            "reasoning_content",
+            "reasoning_content", "display_kind",
         )
         return {key: message.get(key) for key in safe_keys if key in message}
 
@@ -3602,7 +3620,15 @@ class APIServerAdapter(BasePlatformAdapter):
         return web.json_response({
             "object": "list",
             "session_id": resolved_id,
-            "data": [self._message_response(m) for m in messages],
+            # KOVA fork: compaction/bookkeeping rows (context handoffs, display_kind
+            # markers) are internal scaffolding, not conversation — serving them raw let a
+            # hidden handoff hydrate as a user message in clients (kova codex rich round-2).
+            # Upstream solves this with a dedicated display projection; the pinned tree filters
+            # with the compressor's own classifier, the source of truth for compaction shape.
+            "data": [
+                self._message_response(m) for m in messages
+                if not _is_internal_history_row(m)
+            ],
             "pagination": {
                 "limit": limit,
                 "offset": offset,
@@ -3888,7 +3914,10 @@ class APIServerAdapter(BasePlatformAdapter):
                 _enqueue("tool.progress", {"message_id": message_id, "tool_name": tool_name or "_thinking", "delta": preview or ""})
             elif event_type in {"tool.started", "tool.completed", "tool.failed"}:
                 event_name = event_type.replace("tool.", "tool.")
-                _enqueue(event_name, {"message_id": message_id, "tool_name": tool_name, "preview": preview, "args": args})
+                # KOVA fork: forward the executor's failure bit — the adapter dropped **kwargs,
+                # so every failed tool reached SSE clients as a clean tool.completed and clients
+                # rendered failures as successes (kova codex rich round-2).
+                _enqueue(event_name, {"message_id": message_id, "tool_name": tool_name, "preview": preview, "args": args, "is_error": bool(kwargs.get("is_error"))})
 
         async def _run_and_signal() -> None:
             try:
