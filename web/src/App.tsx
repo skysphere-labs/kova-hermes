@@ -102,7 +102,10 @@ import type { Translations } from "@/i18n/types";
 import { PluginPage, PluginSlot, usePlugins } from "@/plugins";
 import type { PluginManifest } from "@/plugins";
 import { useTheme } from "@/themes";
-import { isDashboardEmbeddedChatEnabled } from "@/lib/dashboard-flags";
+import {
+  isDashboardEmbeddedChatEnabled,
+  isKovaModeEnabled,
+} from "@/lib/dashboard-flags";
 import { latchChatActivation } from "@/lib/chat-activation";
 import { api } from "@/lib/api";
 import type { StatusResponse, UpdateCheckResponse } from "@/lib/api";
@@ -123,7 +126,7 @@ function RouteFallback({ label = "Loading…" }: { label?: string }) {
 }
 
 function RootRedirect() {
-  return <Navigate to="/sessions" replace />;
+  return <Navigate to={isKovaModeEnabled() ? "/chat" : "/sessions"} replace />;
 }
 
 function UnknownRouteFallback({ pluginsLoading }: { pluginsLoading: boolean }) {
@@ -131,7 +134,7 @@ function UnknownRouteFallback({ pluginsLoading }: { pluginsLoading: boolean }) {
     // Render nothing during the plugin-load window — a spinner here would just flash.
     return null;
   }
-  return <Navigate to="/sessions" replace />;
+  return <Navigate to={isKovaModeEnabled() ? "/chat" : "/sessions"} replace />;
 }
 
 const CHAT_NAV_ITEM: NavItem = {
@@ -368,11 +371,33 @@ function buildRoutes(
 
 const SIDEBAR_COLLAPSED_KEY = "hermes-sidebar-collapsed";
 
+/**
+ * KOVA mode (server flag, see dashboard-flags.ts): the shell keeps only
+ * these built-in surfaces. Plugin tabs are suppressed entirely — their
+ * API routers are refused server-side in this mode, so mounting their
+ * pages would render dead surfaces.
+ */
+const KOVA_MODE_ROUTES: Record<string, ComponentType> = {
+  "/": RootRedirect,
+  "/sessions": SessionsPage,
+};
+const KOVA_MODE_NAV: NavItem[] = [
+  {
+    path: "/sessions",
+    labelKey: "sessions",
+    label: "Sessions",
+    icon: MessageSquare,
+  },
+];
+const NO_MANIFESTS: PluginManifest[] = [];
+
 export default function App() {
   const { t } = useI18n();
   const { pathname } = useLocation();
-  const { manifests, loading: pluginsLoading } = usePlugins();
+  const { manifests: loadedManifests, loading: pluginsLoading } = usePlugins();
   const { theme } = useTheme();
+  const kovaMode = isKovaModeEnabled();
+  const manifests = kovaMode ? NO_MANIFESTS : loadedManifests;
   const [mobileOpen, setMobileOpen] = useState(false);
   const closeMobile = useCallback(() => setMobileOpen(false), []);
 
@@ -449,20 +474,19 @@ export default function App() {
 
   const builtinRoutes = useMemo(
     () => ({
-      ...BUILTIN_ROUTES_CORE,
+      ...(kovaMode ? KOVA_MODE_ROUTES : BUILTIN_ROUTES_CORE),
       ...(embeddedChat ? { "/chat": ChatRouteSink } : {}),
     }),
-    [embeddedChat],
+    [embeddedChat, kovaMode],
   );
 
   const builtinNav = useMemo(() => {
-    const base = embeddedChat
-      ? [CHAT_NAV_ITEM, ...BUILTIN_NAV_REST]
-      : BUILTIN_NAV_REST;
+    const rest = kovaMode ? KOVA_MODE_NAV : BUILTIN_NAV_REST;
+    const base = embeddedChat ? [CHAT_NAV_ITEM, ...rest] : rest;
     return showTokenAnalytics
       ? base
       : base.filter((n) => n.path !== "/analytics");
-  }, [embeddedChat, showTokenAnalytics]);
+  }, [embeddedChat, kovaMode, showTokenAnalytics]);
 
   const sidebarNav = useMemo(
     () => partitionSidebarNav(builtinNav, manifests),
@@ -549,7 +573,7 @@ export default function App() {
         </Button>
 
         <Typography className="font-bold text-[0.95rem] leading-[0.95] tracking-[0.05em] text-midground">
-          {t.app.brand}
+          {kovaMode ? "KOVA" : t.app.brand}
         </Typography>
       </header>
 
@@ -605,9 +629,15 @@ export default function App() {
                 <PluginSlot name="header-left" />
 
                 <Typography className="font-bold text-[1.125rem] leading-[0.95] tracking-[0.0525rem] text-midground uppercase">
-                  Hermes
-                  <br />
-                  Agent
+                  {kovaMode ? (
+                    "KOVA"
+                  ) : (
+                    <>
+                      Hermes
+                      <br />
+                      Agent
+                    </>
+                  )}
                 </Typography>
               </div>
 
@@ -638,7 +668,7 @@ export default function App() {
               </Button>
             </div>
 
-            <ProfileSwitcher collapsed={isDesktopCollapsed} />
+            {!kovaMode && <ProfileSwitcher collapsed={isDesktopCollapsed} />}
 
             <nav
               className="min-h-0 w-full flex-1 overflow-y-auto overflow-x-hidden border-t border-current/10 py-2"
@@ -690,12 +720,14 @@ export default function App() {
               )}
             </nav>
 
-            <SidebarSystemActions
-              collapsed={isDesktopCollapsed}
-              onNavigate={closeMobile}
-              status={sidebarStatus}
-              tooltipWarmRef={tooltipWarmRef}
-            />
+            {!kovaMode && (
+              <SidebarSystemActions
+                collapsed={isDesktopCollapsed}
+                onNavigate={closeMobile}
+                status={sidebarStatus}
+                tooltipWarmRef={tooltipWarmRef}
+              />
+            )}
 
             <div
               className={cn(

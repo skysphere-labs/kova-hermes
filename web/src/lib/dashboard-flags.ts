@@ -7,6 +7,15 @@ declare global {
      * it directly and for parity with the server's bootstrap script.
      */
     __HERMES_DASHBOARD_EMBEDDED_CHAT__?: boolean;
+    /**
+     * Injected by the server when `HERMES_DASHBOARD_KOVA_MODE=1`: the
+     * dashboard renders as a restricted, KOVA-branded chat surface —
+     * Chat + Sessions only, admin nav and system actions hidden. The
+     * server refuses the admin API surfaces in this mode too (see
+     * `_kova_mode_gate` in `hermes_cli/web_server.py`), so hiding here
+     * is presentation, not the enforcement point.
+     */
+    __HERMES_DASHBOARD_KOVA_MODE__?: boolean;
   }
 }
 
@@ -21,4 +30,9 @@ declare global {
  */
 export function isDashboardEmbeddedChatEnabled(): boolean {
   return true;
+}
+
+/** Whether the server started the dashboard in restricted KOVA mode. */
+export function isKovaModeEnabled(): boolean {
+  return window.__HERMES_DASHBOARD_KOVA_MODE__ === true;
 }

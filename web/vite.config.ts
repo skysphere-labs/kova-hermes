@@ -19,6 +19,7 @@ function hermesDevToken(): Plugin {
   const TOKEN_RE = /window\.__HERMES_SESSION_TOKEN__\s*=\s*"([^"]+)"/;
   const EMBEDDED_RE =
     /window\.__HERMES_DASHBOARD_EMBEDDED_CHAT__\s*=\s*(true|false)/;
+  const KOVA_RE = /window\.__HERMES_DASHBOARD_KOVA_MODE__\s*=\s*(true|false)/;
 
   return {
     name: "hermes:dev-session-token",
@@ -37,13 +38,16 @@ function hermesDevToken(): Plugin {
         }
         const embeddedMatch = html.match(EMBEDDED_RE);
         const embeddedJs = embeddedMatch ? embeddedMatch[1] : "true";
+        const kovaMatch = html.match(KOVA_RE);
+        const kovaJs = kovaMatch ? kovaMatch[1] : "false";
         return [
           {
             tag: "script",
             injectTo: "head",
             children:
               `window.__HERMES_SESSION_TOKEN__="${match[1]}";` +
-              `window.__HERMES_DASHBOARD_EMBEDDED_CHAT__=${embeddedJs};`,
+              `window.__HERMES_DASHBOARD_EMBEDDED_CHAT__=${embeddedJs};` +
+              `window.__HERMES_DASHBOARD_KOVA_MODE__=${kovaJs};`,
           },
         ];
       } catch (err) {

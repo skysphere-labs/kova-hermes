@@ -371,6 +371,17 @@ def _apply_ssh_owner_nonce(nonce: Optional[str]) -> None:
 # injection share a single, testable seam.
 _DASHBOARD_EMBEDDED_CHAT_ENABLED = True
 
+# KOVA mode (``HERMES_DASHBOARD_KOVA_MODE=1``): serve the dashboard as a
+# restricted, KOVA-branded chat surface.  The SPA reduces its shell to the
+# Chat + Sessions tabs (see ``web/src/App.tsx``), and ``_kova_mode_gate``
+# below refuses the admin API surfaces server-side so the reduction is not
+# just cosmetic.  SCOPE, NOT TENANCY: the bind's existing auth (loopback
+# trust or the OAuth gate) still decides WHO gets in — KOVA mode narrows
+# what an authenticated operator can reach, it is not a multi-user or
+# customer isolation boundary.  Customer-facing KOVA chat stays on the
+# kova-studio bridge gateway, which owns roles/scrubbing/injection guards.
+_DASHBOARD_KOVA_MODE = os.environ.get("HERMES_DASHBOARD_KOVA_MODE", "") == "1"
+
 # Desktop's file.attach compatibility transport sends a complete base64 data
 # URL in one JSON-RPC frame. Uvicorn defaults to 16 MiB, which rejects files at
 # the preview ceiling before the dispatcher sees them. Keep the gateway
@@ -646,6 +657,88 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
                                 status_code=404,
                                 content={"detail": "Plugin not found"},
                             )
+    return await call_next(request)
+
+
+# ---------------------------------------------------------------------------
+# KOVA mode API gate — see the ``_DASHBOARD_KOVA_MODE`` comment above.
+#
+# Denied prefixes are the admin surfaces (keys, ops, gateway control, files
+# browser, plugin/skill/MCP management, …).  Read-only prefixes stay
+# reachable for GET (the shell and the chat sidebar read them) but refuse
+# writes.  ``/api/files`` is denied EXCEPT the exact chat image-paste
+# upload route, which the Chat tab depends on.
+# ---------------------------------------------------------------------------
+
+_KOVA_MODE_DENIED_PREFIXES: tuple = (
+    "/api/env",
+    "/api/ops",
+    "/api/gateway",
+    "/api/hermes",
+    "/api/cron",
+    "/api/curator",
+    "/api/mcp",
+    "/api/skills",
+    "/api/pairing",
+    "/api/webhooks",
+    "/api/messaging",
+    "/api/credentials",
+    "/api/providers",
+    "/api/memory",
+    "/api/analytics",
+    "/api/system",
+    "/api/tools",
+    "/api/git",
+    "/api/plugins",
+    "/api/portal",
+    "/api/logs",
+    "/api/dashboard/agent-plugins",
+)
+_KOVA_MODE_READONLY_PREFIXES: tuple = (
+    "/api/config",
+    "/api/profiles",
+    "/api/model",
+    "/api/dashboard/plugins",
+)
+_KOVA_MODE_FILES_ALLOWED = "/api/files/upload-stream"
+_KOVA_MODE_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _prefix_match(path: str, prefixes) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in prefixes)
+
+
+def _kova_mode_denied(path: str, method: str) -> bool:
+    """True iff KOVA mode refuses this request. Pure — unit-testable."""
+    if path == _KOVA_MODE_FILES_ALLOWED:
+        return False
+    if path == "/api/files" or path.startswith("/api/files/"):
+        return True
+    if _prefix_match(path, _KOVA_MODE_DENIED_PREFIXES):
+        return True
+    if method not in _KOVA_MODE_SAFE_METHODS and _prefix_match(
+        path, _KOVA_MODE_READONLY_PREFIXES
+    ):
+        return True
+    return False
+
+
+@app.middleware("http")
+async def _kova_mode_gate(request: Request, call_next):
+    """Refuse the admin API surfaces when KOVA mode is on.
+
+    Registered BEFORE the auth middlewares (so it executes AFTER them,
+    same ordering trick as ``_plugin_api_runtime_gate``): a caller that
+    hasn't cleared auth gets auth's 401 first — this gate's 403 never
+    becomes an unauthenticated fingerprinting oracle.
+    """
+    if _DASHBOARD_KOVA_MODE and _kova_mode_denied(
+        request.url.path, request.method
+    ):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "Not available in KOVA mode."},
+        )
     return await call_next(request)
 
 
@@ -16507,12 +16600,14 @@ def mount_spa(application: FastAPI):
                 status_code=404,
             )
         chat_js = "true" if _DASHBOARD_EMBEDDED_CHAT_ENABLED else "false"
+        kova_js = "true" if _DASHBOARD_KOVA_MODE else "false"
         gated = bool(getattr(app.state, "auth_required", False))
         gated_js = "true" if gated else "false"
         if gated:
             bootstrap_script = (
                 f"<script>"
                 f"window.__HERMES_DASHBOARD_EMBEDDED_CHAT__={chat_js};"
+                f"window.__HERMES_DASHBOARD_KOVA_MODE__={kova_js};"
                 f'window.__HERMES_BASE_PATH__="{prefix}";'
                 f"window.__HERMES_AUTH_REQUIRED__={gated_js};"
                 f"</script>"
@@ -16521,6 +16616,7 @@ def mount_spa(application: FastAPI):
             bootstrap_script = (
                 f'<script>window.__HERMES_SESSION_TOKEN__="{_SESSION_TOKEN}";'
                 f"window.__HERMES_DASHBOARD_EMBEDDED_CHAT__={chat_js};"
+                f"window.__HERMES_DASHBOARD_KOVA_MODE__={kova_js};"
                 f'window.__HERMES_BASE_PATH__="{prefix}";'
                 f"window.__HERMES_AUTH_REQUIRED__={gated_js};"
                 f"</script>"
