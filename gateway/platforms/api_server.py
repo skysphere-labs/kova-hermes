@@ -3969,8 +3969,11 @@ class APIServerAdapter(BasePlatformAdapter):
                     "message_id": message_id,
                     "content": final_response,
                     "completed": True,
-                    "partial": False,
-                    "interrupted": False,
+                    # KOVA fork: forward the run's real terminal state — hardcoding these false
+                    # presented interrupted/truncated replies as complete to SSE clients (kova
+                    # codex rich round-4); mirrors the /v1/runs tier's result-derived idiom.
+                    "partial": bool(result.get("partial")) if isinstance(result, dict) else False,
+                    "interrupted": bool(result.get("interrupted")) if isinstance(result, dict) else False,
                     "runtime": effective_runtime,
                 }))
                 # A steer accepted after the final assistant response is drained
