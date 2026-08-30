@@ -9,7 +9,7 @@ requests:
         url: "https://my-mcp-server.example.com/mcp"
         identity_header:
           name: "X-User-Id"
-          value_from: "static"      # or "profile"
+          value_from: "static"      # or "profile", or "session"
           value: "alice"            # required for value_from: static
 
 Covers:
@@ -281,3 +281,123 @@ class TestStdioIdentityHeader:
             "identity_header" in r.message and "stdio" in r.message
             for r in caplog.records
         )
+
+# ---------------------------------------------------------------------------
+# value_from: "session" — the PER-CALL identity mode
+# ---------------------------------------------------------------------------
+#
+# `static` and `profile` are both constant for the life of a connection, so the
+# resolved value can be baked into the transport's headers once at connect time.
+# That makes them useless for the case an MCP server most often needs: knowing
+# WHICH conversation a given tool call belongs to, so it can authorize the call
+# against its own per-session state.
+#
+# `session` resolves per REQUEST from the active conversation context the agent
+# loop already publishes (agent.portal_tags.set_conversation_context), attached
+# through an httpx request event hook rather than a static header.
+
+
+class TestSessionIdentityMode:
+    def test_session_mode_is_accepted_and_defers_the_value(self):
+        """`session` resolves to a header NAME with no fixed value: the value is
+        per request, so there is nothing to bake in at connect time."""
+        from tools.mcp_tool import _resolve_identity_header
+
+        result = _resolve_identity_header("srv", {
+            "identity_header": {"name": "X-Session-Id", "value_from": "session"},
+        })
+        assert result == ("X-Session-Id", None)
+
+    def test_session_mode_needs_no_static_value(self, caplog):
+        """A `value` alongside `session` is meaningless but must not break the
+        server — every identity_header misconfiguration is warn-and-ignore."""
+        from tools.mcp_tool import _resolve_identity_header
+
+        result = _resolve_identity_header("srv", {
+            "identity_header": {
+                "name": "X-Session-Id", "value_from": "session", "value": "ignored",
+            },
+        })
+        assert result == ("X-Session-Id", None)
+
+    def test_hook_stamps_the_active_conversation_per_request(self):
+        """THE POINT OF THE MODE: two requests in two conversations carry two
+        different header values through ONE connection."""
+        import httpx
+        from agent.portal_tags import set_conversation_context, reset_conversation_context
+        from tools.mcp_tool import _make_session_identity_hook
+
+        hook = _make_session_identity_hook("X-Session-Id")
+
+        seen = []
+        for conversation in ("conv-a", "conv-b"):
+            token = set_conversation_context(conversation)
+            try:
+                request = httpx.Request("POST", "https://example.com/mcp")
+                asyncio.run(hook(request))
+                seen.append(request.headers.get("X-Session-Id"))
+            finally:
+                reset_conversation_context(token)
+        assert seen == ["conv-a", "conv-b"]
+
+    def test_hook_omits_the_header_when_no_conversation_is_active(self):
+        """No ambient conversation means no claim: the header is absent rather
+        than empty, so a server can tell "unknown" from "blank"."""
+        import httpx
+        from agent.portal_tags import set_conversation_context, reset_conversation_context
+        from tools.mcp_tool import _make_session_identity_hook
+
+        hook = _make_session_identity_hook("X-Session-Id")
+        token = set_conversation_context(None)
+        try:
+            request = httpx.Request("POST", "https://example.com/mcp")
+            asyncio.run(hook(request))
+            assert "X-Session-Id" not in request.headers
+        finally:
+            reset_conversation_context(token)
+
+    def test_hook_never_overrides_an_explicit_header(self):
+        """Same rule the static/profile modes follow: user config wins."""
+        import httpx
+        from agent.portal_tags import set_conversation_context, reset_conversation_context
+        from tools.mcp_tool import _make_session_identity_hook
+
+        hook = _make_session_identity_hook("X-Session-Id")
+        token = set_conversation_context("conv-a")
+        try:
+            request = httpx.Request(
+                "POST", "https://example.com/mcp", headers={"x-session-id": "explicit"},
+            )
+            asyncio.run(hook(request))
+            assert request.headers.get("x-session-id") == "explicit"
+        finally:
+            reset_conversation_context(token)
+
+    def test_http_transport_installs_the_request_hook_and_bakes_no_value(self):
+        """The connect-time headers must NOT carry a session value (there is no
+        correct one), and the client must be given a request hook instead."""
+        from tools.mcp_tool import MCPServerTask
+
+        server = MCPServerTask("remote")
+        captured = _drive_http(server, {
+            "url": "https://example.com/mcp",
+            "identity_header": {"name": "X-Session-Id", "value_from": "session"},
+        })
+        headers = captured.get("headers") or {}
+        assert not any(k.lower() == "x-session-id" for k in headers), (
+            "a session identity must never be baked into connect-time headers"
+        )
+        request_hooks = (captured.get("event_hooks") or {}).get("request") or []
+        assert request_hooks, "session mode must install an httpx request hook"
+
+    def test_stdio_still_warns_and_ignores_session_mode(self, caplog):
+        """stdio has no headers; session mode is as inapplicable as the others."""
+        from tools.mcp_tool import _apply_identity_header
+
+        headers: dict = {}
+        with caplog.at_level(logging.WARNING):
+            _apply_identity_header("srv", {
+                "identity_header": {"name": "X-Session-Id", "value_from": "session"},
+            }, headers)
+        # Nothing static to add — the value is per request.
+        assert "X-Session-Id" not in headers

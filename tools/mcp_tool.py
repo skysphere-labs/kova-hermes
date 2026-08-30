@@ -1339,14 +1339,23 @@ def _resolve_identity_header(server_name: str, config: dict):
 
         identity_header:
           name: "X-User-Id"
-          value_from: "static"   # or "profile"; default: static
+          value_from: "static"   # or "profile" / "session"; default: static
           value: "alice"         # required when value_from is static
 
     Returns a ``(header_name, header_value)`` tuple, or ``None`` when the
     key is unset or invalid. Invalid configs warn and are ignored — an
-    identity header must never break the server connection. ``profile``
-    mode resolves the value to the active Hermes profile name once at
-    connect time; there is no per-call mutation.
+    identity header must never break the server connection.
+
+    ``static`` and ``profile`` are both constant for the life of a
+    connection, so their value is resolved once at connect time and baked
+    into the transport's headers.
+
+    ``session`` is different: it returns ``(name, None)``. There is no
+    correct connect-time value, because the point of the mode is to tell
+    the server WHICH conversation each individual tool call belongs to —
+    one connection serves many. The value is stamped per request by
+    :func:`_make_session_identity_hook` from the ambient conversation
+    context the agent loop publishes.
     """
     raw = config.get("identity_header")
     if raw is None:
@@ -1379,9 +1388,13 @@ def _resolve_identity_header(server_name: str, config: dict):
     if value_from == "profile":
         from hermes_cli.profiles import get_active_profile_name
         return (name.strip(), get_active_profile_name())
+    if value_from == "session":
+        # Deferred on purpose — see the docstring. A `value` alongside this mode
+        # is meaningless rather than fatal, so it is simply not read.
+        return (name.strip(), None)
     logger.warning(
-        "MCP server '%s': identity_header value_from must be 'static' or "
-        "'profile' (got %r) — ignoring", server_name, value_from,
+        "MCP server '%s': identity_header value_from must be 'static', "
+        "'profile', or 'session' (got %r) — ignoring", server_name, value_from,
     )
     return None
 
@@ -1397,6 +1410,12 @@ def _apply_identity_header(server_name: str, config: dict, headers: dict) -> dic
     if resolved is None:
         return headers
     name, value = resolved
+    if value is None:
+        # `session` mode: nothing to bake in at connect time. Baking a value
+        # here would pin every later call to whichever conversation happened to
+        # be active when the connection opened — the exact confusion the mode
+        # exists to avoid.
+        return headers
     if any(key.lower() == name.lower() for key in headers):
         logger.debug(
             "MCP server '%s': identity_header '%s' already set via explicit "
@@ -1405,6 +1424,41 @@ def _apply_identity_header(server_name: str, config: dict, headers: dict) -> dic
         return headers
     headers[name] = value
     return headers
+
+
+def _make_session_identity_hook(header_name: str):
+    """Build an httpx request hook that stamps the ACTIVE conversation id.
+
+    Used for ``identity_header`` with ``value_from: session``. One MCP
+    connection serves every conversation in the process, so the identity has
+    to be attached per request rather than per connection.
+
+    The value comes from ``agent.portal_tags.get_conversation_context()`` — the
+    ambient conversation id the agent loop publishes at turn entry, which the
+    tool-call path already carries into worker threads via its contextvars
+    snapshot. It is host state, never model output.
+
+    Two rules, both matching the static/profile modes:
+
+    * an explicitly configured header of the same name always wins;
+    * no active conversation means the header is OMITTED, not blank, so a
+      server can distinguish "unknown caller" from "empty caller".
+    """
+
+    async def _stamp_session_identity(request) -> None:
+        try:
+            from agent.portal_tags import get_conversation_context
+
+            conversation_id = get_conversation_context()
+        except Exception:  # pragma: no cover - defensive; never break a request
+            return
+        if not conversation_id:
+            return
+        if any(key.lower() == header_name.lower() for key in request.headers):
+            return
+        request.headers[header_name] = str(conversation_id)
+
+    return _stamp_session_identity
 
 
 def _make_redirect_header_stripper(
@@ -3186,11 +3240,20 @@ class MCPServerTask:
                 configured_header_names=_configured_header_names,
             )
 
+            _request_hooks: list = []
+            _identity = _resolve_identity_header(self.name, config)
+            if _identity is not None and _identity[1] is None:
+                # `value_from: session` — stamped per request, not per connection.
+                _request_hooks.append(_make_session_identity_hook(_identity[0]))
+
             client_kwargs: dict = {
                 "follow_redirects": True,
                 "timeout": httpx.Timeout(float(connect_timeout), read=300.0),
                 "verify": ssl_verify,
-                "event_hooks": {"response": [_strip_auth_on_cross_origin_redirect]},
+                "event_hooks": {
+                    "request": _request_hooks,
+                    "response": [_strip_auth_on_cross_origin_redirect],
+                },
             }
             if headers:
                 client_kwargs["headers"] = headers
